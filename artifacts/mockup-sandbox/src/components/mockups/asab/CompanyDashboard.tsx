@@ -36,7 +36,7 @@ import { useEmployeeDeliveredSales } from "./_pages/accountant/useEmployeeDelive
 import { LangContext } from "./_shared/LangContext.tsx";
 import { AccAssets } from "./_pages/accountant/AccAssets";
 import { AssetDraftProvider } from "./_shared/assetDraft";
-import { api, generateCommandId } from "../../../api/client";
+import { api, downloadBlob, generateCommandId } from "../../../api/client";
 import { toast } from "sonner";
 import { ErrorBoundary } from "../../ErrorBoundary.tsx";
 import { hasActiveSubscription } from "../../../api/responseContracts";
@@ -67,14 +67,15 @@ import {
   useReminders, usePatchReminder, useCreateReminder, useDeleteReminder,
   useReports, useDownloadReport,
   // Company Admin
-  useCompanyAdminDashboard, useCompanyUsers, useToggleCompanyUserStatus, useCreateCompanyInvitation,
+  useCompanyAdminDashboard, useCompanyUsers, useCompanyUsersPage, useToggleCompanyUserStatus, useCreateCompanyInvitation,
   useCompanyBrands, useCreateBranch, useCompanyModules, useToggleCompanyModule,
   useCompanySettings, useUpdateCompanySettings, useUpgradeSubscription, useContactSales,
   useCompanySubscription, useCompanyPlans,
   // Billing
   useBillingSummary, useBillingInvoices, useExportInvoices, useDownloadInvoicePDF, useExportJobStatus,
   // Support
-  useSupportChannels, useCreateTicket,
+  useSupportChannels, useCreateTicket, useSupportTicketsPage, useSupportTicket,
+  useReplyToTicket, useCloseTicket, useUploadTicketAttachment,
   // Head
   useHeadDashboard, useAccountantsPerformance, useHeadReminders, usePatchHeadReminder,
   useMarkAllHeadRemindersDone, usePostToERP,
@@ -3100,8 +3101,22 @@ export function CASubscription() {
 
 export function CAUsers() {
   const { t, dir, lang } = useCLang();
-  type U = { id:string;name:string;role:string;branch:string;email:string;status:"active"|"inactive";last:string };
-  const { data: apiUsers = [], isLoading: isUsersLoading, isError: isUsersError, error: usersError, refetch: refetchUsers } = useCompanyUsers();
+  type UStatus = "active" | "inactive" | "archived" | "invited";
+  type U = { id:string;name:string;role:string;roleKey:string;brand:string;branch:string;email:string;phone?:string;status:UStatus;last:string };
+  const [search, setSearch] = useState("");
+  const [roleFilter, setRoleFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"" | "active" | "inactive" | "archived" | "invited">("");
+  const [page, setPage] = useState(1);
+  const pageSize = 20;
+  const { data: usersPage, isLoading: isUsersLoading, isError: isUsersError, error: usersError, refetch: refetchUsers } = useCompanyUsersPage({
+    search: search.trim() || undefined,
+    roleKey: roleFilter || undefined,
+    status: statusFilter || undefined,
+    page,
+    pageSize,
+  });
+  const apiUsers = usersPage?.items ?? [];
+  const usersMeta = usersPage?.meta ?? { page: 1, pageSize, total: apiUsers.length, totalPages: 1 };
   const { data: apiInvites = [], isLoading: isInvitesLoading, isError: isInvitesError, error: invitesError, refetch: refetchInvites } = useCompanyInvitations();
   const toggleMut = useToggleCompanyUserStatus();
   const inviteMut = useCreateCompanyInvitation();
@@ -3111,17 +3126,20 @@ export function CAUsers() {
   // T14.2 — pending invitations are email-only; no token is exposed by the API.
   const rawInvites = Array.isArray(apiInvites) ? apiInvites : [];
   const pendingInvites = rawInvites.filter(i=>i.status==="pending");
-  const ROLE_AR: Record<string,string> = { head:"رئيس الحسابات", accountant:"محاسب", branch:"مدير فرع", procurement:"مدير مشتريات" };
+  const ROLE_AR: Record<string,string> = { "company-admin":"مدير الشركة", head:"رئيس الحسابات", accountant:"محاسب", branch:"مدير فرع", procurement:"مدير مشتريات" };
   // Driven by GET /company/me/users. No static seed.
   const [localUsers,setLocalUsers]=useState<U[]>([]);
   const rawUsers = Array.isArray(apiUsers) ? apiUsers : [];
   const users: U[] = rawUsers.map((u): U => ({
     id: u.id,
     name: u.name,
-    role: u.roleLabel || u.roleKey,
+    role: u.roleLabel || ROLE_AR[u.roleKey] || u.roleKey,
+    roleKey: u.roleKey,
+    brand: u.brandName || "—",
     branch: u.branchName || "—",
     email: u.email,
-    status: u.status === "active" ? "active" : "inactive",
+    phone: u.phone,
+    status: u.status === "active" ? "active" : u.status === "archived" ? "archived" : u.status === "invited" ? "invited" : "inactive",
     last: u.lastActiveAt || "",
   }));
   const { data: brandLookup = [] } = useLookup("brands");
@@ -3131,7 +3149,6 @@ export function CAUsers() {
 
   // Hooks moved above conditional returns to satisfy React Rules of Hooks (W1-B / R03)
   const [showAdd, setShowAdd] = useState(false);
-  const [search, setSearch] = useState("");
   const [inviteForm, setInviteForm] = useState<{
     name: string;
     email: string;
@@ -3208,18 +3225,43 @@ export function CAUsers() {
       setLocalUsers(p=>p.map(u=>u.id===id?{...u,status:u.status==="active"?"inactive":"active"}:u));
     }
   };
-  const shown=users.filter(u=>!search||u.name.includes(search)||u.role.includes(search));
-  const RB:Record<string,string>={"رئيس الحسابات":"bg-blue-50 text-blue-700 border border-blue-100","محاسب":"bg-purple-50 text-purple-700 border border-purple-100","مدير فرع":"bg-emerald-50 text-emerald-700 border border-emerald-100","مدير مشتريات":"bg-amber-50 text-amber-700 border border-amber-100"};
+  const shown=users;
+  const totalUsersCount = usersMeta.total ?? users.length;
+  const activeUsersCount = usersMeta.activeCount ?? users.filter(u=>u.status==="active").length;
+  const totalPages = Math.max(1, usersMeta.totalPages ?? 1);
+  const RB:Record<string,string>={"مدير الشركة":"bg-red-50 text-red-700 border border-red-100","رئيس الحسابات":"bg-blue-50 text-blue-700 border border-blue-100","محاسب":"bg-purple-50 text-purple-700 border border-purple-100","مدير فرع":"bg-emerald-50 text-emerald-700 border border-emerald-100","مدير مشتريات":"bg-amber-50 text-amber-700 border border-amber-100"};
   return (
     <div className="space-y-5" dir={dir}>
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-xl font-bold text-gray-800">{t("إدارة المستخدمين","User Management")}</h2>
-          <p className="text-gray-400 text-sm">{users.filter(u=>u.status==="active").length} {t("نشط","active")} · {users.length} {t("مستخدم","users")}</p>
+          <p className="text-gray-400 text-sm" data-testid="ca-users-totals">{activeUsersCount} {t("نشط","active")} · {totalUsersCount} {t("مستخدم","users")}</p>
         </div>
         <Btn variant="primary" onClick={()=>setShowAdd(true)}><Plus size={13}/> {t("إضافة مستخدم","Add User")}</Btn>
       </div>
-      <div className="bg-white rounded-xl border border-gray-100 shadow-sm p-4"><div className="flex items-center gap-2 border border-gray-200 rounded-lg px-3 py-2"><Search size={13} className="text-gray-400"/><input aria-label={t("البحث عن المستخدمين بالاسم أو الدور","Search company users by name or role")} value={search} onChange={e=>setSearch(e.target.value)} placeholder={t("بحث...","Search...")} className="flex-1 text-sm outline-none"/></div></div>
+      <div className="bg-white rounded-xl border border-gray-100 shadow-sm p-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-2 border border-gray-200 rounded-lg px-3 py-2 flex-1 min-w-[180px]">
+            <Search size={13} className="text-gray-400"/>
+            <input aria-label={t("البحث عن المستخدمين بالاسم أو البريد","Search company users by name or email")} value={search} onChange={e=>{ setSearch(e.target.value); setPage(1); }} placeholder={t("بحث بالاسم أو البريد...","Search by name or email...")} className="flex-1 text-sm outline-none"/>
+          </div>
+          <select aria-label={t("تصفية حسب الدور","Filter by role")} value={roleFilter} onChange={e=>{ setRoleFilter(e.target.value); setPage(1); }} className="text-xs border border-gray-200 rounded-lg px-3 py-2 bg-white text-gray-700">
+            <option value="">{t("جميع الأدوار","All Roles")}</option>
+            <option value="company-admin">{t("مدير الشركة","Company Admin")}</option>
+            <option value="head">{t("رئيس الحسابات","Head Accountant")}</option>
+            <option value="accountant">{t("محاسب","Accountant")}</option>
+            <option value="branch">{t("مدير فرع","Branch Manager")}</option>
+            <option value="procurement">{t("مدير مشتريات","Procurement Manager")}</option>
+          </select>
+          <select aria-label={t("تصفية حسب الحالة","Filter by status")} value={statusFilter} onChange={e=>{ setStatusFilter(e.target.value as any); setPage(1); }} className="text-xs border border-gray-200 rounded-lg px-3 py-2 bg-white text-gray-700">
+            <option value="">{t("جميع الحالات","All Statuses")}</option>
+            <option value="active">{t("نشط","Active")}</option>
+            <option value="inactive">{t("غير نشط","Inactive")}</option>
+            <option value="archived">{t("مؤرشف","Archived")}</option>
+            <option value="invited">{t("مدعو","Invited")}</option>
+          </select>
+        </div>
+      </div>
       {pendingInvites.length>0&&(
         <div className="bg-white rounded-xl border border-amber-100 shadow-sm overflow-hidden">
           <div className="px-5 py-3 bg-amber-50/60 border-b border-amber-100 flex items-center gap-2"><Send size={13} className="text-amber-600"/><span className="text-xs font-bold text-amber-700">{t("دعوات معلّقة","Pending Invitations")} — {pendingInvites.length}</span></div>
@@ -3237,14 +3279,32 @@ export function CAUsers() {
         </div>
       )}
       <div className="bg-white rounded-xl border border-gray-100 shadow-sm overflow-hidden">
-        {shown.map(u=>(
-          <div key={u.id} className="px-5 py-4 flex items-center gap-4 border-b border-gray-50 last:border-0 hover:bg-gray-50/50">
+        {shown.length===0 ? (
+          <div className="p-8 text-center text-sm text-gray-400">{t("لا توجد نتائج مطابقة","No matching users")}</div>
+        ) : shown.map(u=>{
+          const statusBadgeCls = u.status==="active"
+            ? "bg-emerald-50 text-emerald-700"
+            : u.status==="archived"
+              ? "bg-rose-50 text-rose-700"
+              : u.status==="invited"
+                ? "bg-amber-50 text-amber-700"
+                : "bg-gray-100 text-gray-500";
+          const statusLabel = u.status==="active"
+            ? `● ${t("نشط","Active")}`
+            : u.status==="archived"
+              ? `■ ${t("مؤرشف","Archived")}`
+              : u.status==="invited"
+                ? `◷ ${t("مدعو","Invited")}`
+                : `○ ${t("غير نشط","Inactive")}`;
+          return (
+          <div key={u.id} data-testid="ca-user-row" className="px-5 py-4 flex items-center gap-4 border-b border-gray-50 last:border-0 hover:bg-gray-50/50">
             <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-purple-400 to-blue-500 flex items-center justify-center text-white font-bold text-sm flex-shrink-0">{u.name[0]}</div>
             <div className="flex-1 min-w-0">
-              <div className="flex items-center gap-2 flex-wrap"><span className="font-semibold text-gray-800 text-sm">{u.name}</span><Badge className={`${RB[u.role]||"bg-gray-50 text-gray-600"} text-[10px]`}>{u.role}</Badge><span className={`text-[10px] px-1.5 py-0.5 rounded-full font-bold ${u.status==="active"?"bg-emerald-50 text-emerald-700":"bg-gray-100 text-gray-400"}`}>{u.status==="active"?`● ${t("نشط","Active")}`:` ○ ${t("غير نشط","Inactive")}`}</span></div>
-              <div className="flex gap-3 mt-0.5"><p className="text-xs text-gray-400" dir="ltr">{u.email}</p>{u.branch!=="—"&&<span className="text-[10px] text-gray-500">{u.branch}</span>}</div>
+              <div className="flex items-center gap-2 flex-wrap"><span className="font-semibold text-gray-800 text-sm">{u.name}</span><Badge className={`${RB[u.role]||"bg-gray-50 text-gray-600"} text-[10px]`}>{u.role}</Badge><span className={`text-[10px] px-1.5 py-0.5 rounded-full font-bold ${statusBadgeCls}`}>{statusLabel}</span></div>
+              <div className="flex gap-3 mt-0.5"><p className="text-xs text-gray-400" dir="ltr">{u.email}</p>{u.brand!=="—"&&<span className="text-[10px] text-purple-600">{u.brand}</span>}{u.branch!=="—"&&<span className="text-[10px] text-gray-500">{u.branch}</span>}</div>
             </div>
             <div className="flex gap-1.5">
+              {u.status !== "archived" && (
               <button
                 onClick={()=>toggle(u.id)}
                 disabled={toggleMut.isPending}
@@ -3252,11 +3312,12 @@ export function CAUsers() {
                 className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border transition-colors disabled:opacity-50 ${u.status==="active"?"bg-gray-50 border-gray-200 text-gray-600 hover:bg-red-50 hover:text-red-600":"bg-emerald-50 border-emerald-200 text-emerald-700"}`}>
                 {u.status==="active"?t("إيقاف","Disable"):t("تفعيل","Enable")}
               </button>
+              )}
               <button
                 onClick={()=>{
                   setEditingUser(u);
                   setEditUserName(u.name);
-                  setEditUserPhone((u as any).phone || "");
+                  setEditUserPhone(u.phone || "");
                   setEditUserError(null);
                 }}
                 aria-label={t("تعديل بيانات المستخدم","Edit user details")}
@@ -3265,7 +3326,17 @@ export function CAUsers() {
               </button>
             </div>
           </div>
-        ))}
+          );
+        })}
+        {totalPages > 1 && (
+          <div className="px-5 py-3 bg-gray-50/70 border-t border-gray-100 flex items-center justify-between text-xs text-gray-600" data-testid="ca-users-pagination">
+            <span>{t("صفحة","Page")} {page} {t("من","of")} {totalPages} ({totalUsersCount} {t("مستخدم","users")})</span>
+            <div className="flex items-center gap-2">
+              <button type="button" disabled={page <= 1} onClick={()=>setPage(p=>Math.max(1, p-1))} className="px-3 py-1 rounded-lg border border-gray-200 bg-white disabled:opacity-40">{t("السابق","Previous")}</button>
+              <button type="button" disabled={page >= totalPages} onClick={()=>setPage(p=>Math.min(totalPages, p+1))} className="px-3 py-1 rounded-lg border border-gray-200 bg-white disabled:opacity-40">{t("التالي","Next")}</button>
+            </div>
+          </div>
+        )}
       </div>
       {/* CA-F08: Edit User Modal */}
       {editingUser&&(
@@ -3639,8 +3710,8 @@ export function CABranches() {
             <div className="space-y-3">
               <div><label className="text-xs font-semibold text-gray-600 block mb-1">{t("المدير الجديد","New Manager")}</label>
                 <select value={newMgrUserId} onChange={e=>setNewMgrUserId(e.target.value)} className="w-full text-sm border border-gray-200 rounded-xl px-3 py-2.5 outline-none focus:border-purple-400">
-                  <option value="">{t("— اختر عضواً —","— Select a member —")}</option>
-                  {(members as any[]).filter(m=>m.status==="active").map((m:any)=><option key={m.id} value={m.id}>{m.name} · {m.roleLabel||m.roleKey}</option>)}
+                  <option value="">{t("— اختر مدير فرع —","— Select a branch manager —")}</option>
+                  {(members as any[]).filter(m=>m.status==="active"&&(m.roleKey??m.role?.key)==="branch").map((m:any)=>{ const uid = m.userId ?? m.id; return <option key={uid} value={uid}>{m.name} · {m.roleLabel||m.roleKey}</option>; })}
                 </select>
               </div>
               <div className="bg-blue-50 border border-blue-100 rounded-xl px-3 py-2 text-[11px] text-blue-700">{t("يجب أن يكون المدير الجديد عضواً نشطاً في الشركة؛ سيُنقل نطاق بياناته للفرع.","The new manager must be an active company member; their data scope moves to this branch.")}</div>
@@ -4296,22 +4367,65 @@ function CASupport() {
   const { t, dir, lang } = useCLang();
   const { data: apiChannels, isLoading: isChannelsLoading } = useSupportChannels();
   const createTicketMut = useCreateTicket();
+  const replyTicketMut = useReplyToTicket();
+  const closeTicketMut = useCloseTicket();
+  const uploadAttachmentMut = useUploadTicketAttachment();
+
   const submitLockRef = useRef(false);
   const [categoryKey, setCategoryKey] = useState<string>("");
+  const [subjectText, setSubjectText] = useState("");
   const [msgBody, setMsgBody] = useState("");
   const [sent, setSent] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const [ticketPage, setTicketPage] = useState(1);
+  const [statusFilter, setStatusFilter] = useState<string>("");
+  const [selectedTicketId, setSelectedTicketId] = useState<string | null>(null);
+  const [replyBody, setReplyBody] = useState("");
+  const [replyError, setReplyError] = useState<string | null>(null);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [downloadingAttId, setDownloadingAttId] = useState<string | null>(null);
+  const attachmentInputRef = useRef<HTMLInputElement | null>(null);
+
+  const ticketsQuery = useSupportTicketsPage({
+    page: ticketPage,
+    pageSize: 10,
+    ...(statusFilter ? { status: statusFilter } : {}),
+  });
+  const ticketDetailQuery = useSupportTicket(selectedTicketId);
+
+  const tickets = ticketsQuery.data?.data ?? [];
+  const ticketsMeta = ticketsQuery.data?.meta ?? { page: 1, pageSize: 10, total: 0, totalPages: 1 };
+  const selectedTicket = ticketDetailQuery.data ?? null;
 
   const rawChannels: any[] = Array.isArray(apiChannels)
     ? apiChannels
     : ((apiChannels as any)?.data ?? []);
   const channels = rawChannels.map((c: any) => parseSupportChannel(c, lang as "ar" | "en"));
 
+  const statusBadge = (status: string) => {
+    switch (status) {
+      case "open":
+        return { cls: "bg-emerald-50 text-emerald-700 border-emerald-200", label: t("مفتوحة", "Open") };
+      case "waiting_customer":
+      case "pending":
+        return { cls: "bg-amber-50 text-amber-700 border-amber-200", label: t("بانتظار ردك", "Waiting Reply") };
+      case "in_progress":
+        return { cls: "bg-blue-50 text-blue-700 border-blue-200", label: t("قيد المعالجة", "In Progress") };
+      case "resolved":
+        return { cls: "bg-purple-50 text-purple-700 border-purple-200", label: t("تم الحل", "Resolved") };
+      case "closed":
+        return { cls: "bg-gray-100 text-gray-600 border-gray-200", label: t("مغلقة", "Closed") };
+      default:
+        return { cls: "bg-gray-100 text-gray-600 border-gray-200", label: status };
+    }
+  };
+
   const handleSend = async () => {
     if (createTicketMut.isPending || submitLockRef.current) return;
     setErrorMessage(null);
     const result = await runSupportTicketSubmit(
-      { category: categoryKey, body: msgBody },
+      { category: categoryKey, subject: subjectText, body: msgBody },
       lang,
       (payload) => createTicketMut.mutateAsync(payload),
       submitLockRef
@@ -4319,9 +4433,65 @@ function CASupport() {
     if (result.success) {
       setSent(true);
       setErrorMessage(null);
+      setTicketPage(1);
     } else {
       setSent(false);
       setErrorMessage(result.error);
+    }
+  };
+
+  const handleReplySubmit = async () => {
+    if (!selectedTicketId || replyTicketMut.isPending) return;
+    const trimmed = replyBody.trim();
+    if (!trimmed) {
+      setReplyError(t("يرجى كتابة نص الرد", "Please enter a reply message"));
+      return;
+    }
+    setReplyError(null);
+    try {
+      await replyTicketMut.mutateAsync({ id: selectedTicketId, body: trimmed });
+      setReplyBody("");
+    } catch (err) {
+      setReplyError(getErrorMessage(err, lang));
+    }
+  };
+
+  const handleCloseTicket = async () => {
+    if (!selectedTicketId || closeTicketMut.isPending) return;
+    try {
+      await closeTicketMut.mutateAsync(selectedTicketId);
+    } catch {
+      // handled by mutation onError toast
+    }
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !selectedTicketId || uploadAttachmentMut.isPending) return;
+    setAttachmentError(null);
+    try {
+      await uploadAttachmentMut.mutateAsync({ id: selectedTicketId, file });
+    } catch (err) {
+      setAttachmentError(getErrorMessage(err, lang));
+    }
+  };
+
+  const handleDownloadAttachment = async (attId: string, filename: string, downloadUrl?: string) => {
+    if (!selectedTicketId || downloadingAttId) return;
+    setDownloadingAttId(attId);
+    setAttachmentError(null);
+    try {
+      const apiPath = downloadUrl && downloadUrl.startsWith("/api/v1/")
+        ? downloadUrl.replace(/^\/api\/v1/, "")
+        : `/company/me/support/tickets/${selectedTicketId}/attachments/${attId}/download`;
+      await downloadBlob(apiPath, filename);
+    } catch (err) {
+      const msg = getErrorMessage(err, lang);
+      setAttachmentError(msg);
+      toast.error(msg);
+    } finally {
+      setDownloadingAttId(null);
     }
   };
 
@@ -4389,6 +4559,7 @@ function CASupport() {
             <Btn
               onClick={() => {
                 setSent(false);
+                setSubjectText("");
                 setMsgBody("");
                 setCategoryKey("");
                 setErrorMessage(null);
@@ -4408,6 +4579,7 @@ function CASupport() {
               </div>
             )}
             <select
+              aria-label={t("نوع المشكلة", "Issue type")}
               value={categoryKey}
               onChange={(e) => {
                 setCategoryKey(e.target.value);
@@ -4423,6 +4595,14 @@ function CASupport() {
                 </option>
               ))}
             </select>
+            <input
+              type="text"
+              value={subjectText}
+              onChange={(e) => setSubjectText(e.target.value)}
+              placeholder={t("عنوان التذكرة (اختياري)...", "Ticket subject (optional)...")}
+              disabled={createTicketMut.isPending}
+              className="w-full text-sm border border-gray-200 rounded-xl px-3 py-2.5 outline-none focus:border-purple-400 disabled:bg-gray-50 disabled:text-gray-400"
+            />
             <textarea
               rows={4}
               value={msgBody}
@@ -4452,6 +4632,306 @@ function CASupport() {
           </div>
         )}
       </div>
+
+      {/* Tickets List & Detail */}
+      <div className="bg-white rounded-xl border border-gray-100 shadow-sm p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="font-bold text-gray-800 text-sm">{t("تذاكر الدعم", "Support Tickets")}</h3>
+            <p className="text-xs text-gray-400">
+              {t(`إجمالي التذاكر: ${ticketsMeta.total}`, `Total tickets: ${ticketsMeta.total}`)}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label={t("تصفية حسب الحالة", "Filter by status")}
+              value={statusFilter}
+              onChange={(e) => {
+                setStatusFilter(e.target.value);
+                setTicketPage(1);
+              }}
+              className="text-xs border border-gray-200 rounded-lg px-2.5 py-1.5 outline-none bg-white"
+            >
+              <option value="">{t("كل الحالات", "All statuses")}</option>
+              <option value="open">{t("مفتوحة", "Open")}</option>
+              <option value="waiting_customer">{t("بانتظار ردك", "Waiting Reply")}</option>
+              <option value="resolved">{t("تم الحل", "Resolved")}</option>
+              <option value="closed">{t("مغلقة", "Closed")}</option>
+            </select>
+            <Btn
+              variant="ghost"
+              size="sm"
+              onClick={() => ticketsQuery.refetch()}
+              disabled={ticketsQuery.isFetching}
+            >
+              <RefreshCw size={12} className={ticketsQuery.isFetching ? "animate-spin" : ""} />
+              <span>{t("تحديث", "Refresh")}</span>
+            </Btn>
+          </div>
+        </div>
+
+        {ticketsQuery.isLoading ? (
+          <div className="p-6 text-center text-gray-400 text-sm flex items-center justify-center gap-2">
+            <RefreshCw size={14} className="animate-spin text-purple-600" />
+            <span>{t("جاري تحميل التذاكر...", "Loading tickets...")}</span>
+          </div>
+        ) : ticketsQuery.isError ? (
+          <div role="alert" className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertTriangle size={14} className="shrink-0" />
+              <span>{getErrorMessage(ticketsQuery.error, lang)}</span>
+            </div>
+            <Btn variant="ghost" size="sm" onClick={() => ticketsQuery.refetch()}>
+              <RefreshCw size={12} /> {t("إعادة المحاولة", "Retry")}
+            </Btn>
+          </div>
+        ) : tickets.length === 0 ? (
+          <div className="p-8 text-center text-gray-400 text-sm border border-dashed border-gray-200 rounded-xl">
+            {t("لا توجد تذاكر دعم حالياً", "No support tickets found")}
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {tickets.map((tkt) => {
+              const badge = statusBadge(tkt.status);
+              const isSelected = selectedTicketId === tkt.id;
+              return (
+                <div
+                  key={tkt.id}
+                  className={`rounded-xl border p-4 transition-colors ${
+                    isSelected ? "border-purple-300 bg-purple-50/30" : "border-gray-100 hover:border-purple-200"
+                  }`}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {tkt.publicId && (
+                          <span className="font-mono text-xs text-purple-700 font-semibold" dir="ltr">
+                            {tkt.publicId}
+                          </span>
+                        )}
+                        <Badge className={`text-[10px] border ${badge.cls}`}>{badge.label}</Badge>
+                        {tkt.category && (
+                          <span className="text-[11px] text-gray-400">{tkt.category}</span>
+                        )}
+                      </div>
+                      <p className="font-semibold text-sm text-gray-800 break-words">{tkt.subject}</p>
+                      {tkt.body && (
+                        <p className="text-xs text-gray-500 line-clamp-2 break-words">{tkt.body}</p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Btn
+                        variant={isSelected ? "primary" : "ghost"}
+                        size="sm"
+                        onClick={() => {
+                          setSelectedTicketId(isSelected ? null : tkt.id);
+                          setReplyError(null);
+                          setAttachmentError(null);
+                        }}
+                      >
+                        <Eye size={12} />
+                        <span>{isSelected ? t("إخفاء", "Hide") : t("التفاصيل", "Details")}</span>
+                      </Btn>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+
+            {ticketsMeta.totalPages > 1 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-gray-100 text-xs text-gray-500">
+                <span>
+                  {t(
+                    `صفحة ${ticketsMeta.page} من ${ticketsMeta.totalPages}`,
+                    `Page ${ticketsMeta.page} of ${ticketsMeta.totalPages}`
+                  )}
+                </span>
+                <div className="flex items-center gap-2">
+                  <Btn
+                    variant="ghost"
+                    size="sm"
+                    disabled={ticketPage <= 1 || ticketsQuery.isFetching}
+                    onClick={() => setTicketPage((p) => Math.max(1, p - 1))}
+                  >
+                    {t("السابق", "Previous")}
+                  </Btn>
+                  <Btn
+                    variant="ghost"
+                    size="sm"
+                    disabled={ticketPage >= ticketsMeta.totalPages || ticketsQuery.isFetching}
+                    onClick={() => setTicketPage((p) => p + 1)}
+                  >
+                    {t("التالي", "Next")}
+                  </Btn>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Selected Ticket Detail */}
+      {selectedTicketId && (
+        <div className="bg-white rounded-xl border border-purple-200 shadow-sm p-5 space-y-4">
+          {ticketDetailQuery.isLoading ? (
+            <div className="p-6 text-center text-gray-400 text-sm flex items-center justify-center gap-2">
+              <RefreshCw size={14} className="animate-spin text-purple-600" />
+              <span>{t("جاري تحميل تفاصيل التذكرة...", "Loading ticket details...")}</span>
+            </div>
+          ) : ticketDetailQuery.isError || !selectedTicket ? (
+            <div role="alert" className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex flex-wrap items-center justify-between gap-2">
+              <span>
+                {ticketDetailQuery.error
+                  ? getErrorMessage(ticketDetailQuery.error, lang)
+                  : t("تعذر تحميل التذكرة", "Unable to load ticket")}
+              </span>
+              <Btn variant="ghost" size="sm" onClick={() => ticketDetailQuery.refetch()}>
+                <RefreshCw size={12} /> {t("إعادة المحاولة", "Retry")}
+              </Btn>
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-gray-100 pb-3">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {selectedTicket.publicId && (
+                      <span className="font-mono text-xs font-bold text-purple-700" dir="ltr">
+                        {selectedTicket.publicId}
+                      </span>
+                    )}
+                    <Badge className={`text-[10px] border ${statusBadge(selectedTicket.status).cls}`}>
+                      {statusBadge(selectedTicket.status).label}
+                    </Badge>
+                  </div>
+                  <h4 className="font-bold text-base text-gray-800 break-words">{selectedTicket.subject}</h4>
+                  {selectedTicket.body && (
+                    <p className="text-sm text-gray-600 whitespace-pre-wrap break-words">{selectedTicket.body}</p>
+                  )}
+                </div>
+                {selectedTicket.status !== "closed" && (
+                  <Btn
+                    variant="ghost"
+                    size="sm"
+                    disabled={closeTicketMut.isPending}
+                    onClick={handleCloseTicket}
+                  >
+                    <XCircle size={13} />
+                    <span>{closeTicketMut.isPending ? t("جاري الإغلاق...", "Closing...") : t("إغلاق التذكرة", "Close Ticket")}</span>
+                  </Btn>
+                )}
+              </div>
+
+              {/* Messages */}
+              <div className="space-y-2">
+                <h5 className="text-xs font-bold text-gray-700">{t("المحادثة والردود", "Messages")}</h5>
+                {(selectedTicket.messages ?? []).length === 0 ? (
+                  <p className="text-xs text-gray-400">{t("لا توجد ردود بعد", "No replies yet")}</p>
+                ) : (
+                  <div className="space-y-2 max-h-64 overflow-y-auto">
+                    {(selectedTicket.messages ?? []).map((m) => (
+                      <div key={m.id} className="rounded-lg bg-gray-50 border border-gray-100 p-3 text-xs space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-gray-400">
+                          <span className="font-semibold text-gray-600">
+                            {m.authorType === "agent" ? t("فريق الدعم", "Support") : t("العميل", "Customer")}
+                          </span>
+                          <span dir="ltr">{m.createdAt ? new Date(m.createdAt).toLocaleString() : ""}</span>
+                        </div>
+                        <p className="text-gray-800 whitespace-pre-wrap break-words">{m.body}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {replyError && (
+                  <div role="alert" className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs">
+                    {replyError}
+                  </div>
+                )}
+
+                <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                  <textarea
+                    rows={2}
+                    value={replyBody}
+                    onChange={(e) => {
+                      setReplyBody(e.target.value);
+                      if (replyError) setReplyError(null);
+                    }}
+                    placeholder={t("اكتب ردك هنا...", "Write your reply...")}
+                    disabled={replyTicketMut.isPending}
+                    className="flex-1 text-xs border border-gray-200 rounded-xl px-3 py-2 outline-none resize-none focus:border-purple-400 disabled:bg-gray-50"
+                  />
+                  <Btn
+                    variant="primary"
+                    size="sm"
+                    disabled={replyTicketMut.isPending}
+                    onClick={handleReplySubmit}
+                  >
+                    <Send size={12} />
+                    <span>{replyTicketMut.isPending ? t("جاري الإرسال...", "Sending...") : t("إرسال الرد", "Send Reply")}</span>
+                  </Btn>
+                </div>
+              </div>
+
+              {/* Attachments */}
+              <div className="space-y-2 border-t border-gray-100 pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h5 className="text-xs font-bold text-gray-700 flex items-center gap-1.5">
+                    <Paperclip size={12} />
+                    <span>{t("المرفقات", "Attachments")}</span>
+                  </h5>
+                  <div>
+                    <input
+                      ref={attachmentInputRef}
+                      type="file"
+                      className="hidden"
+                      onChange={handleFileChange}
+                    />
+                    <Btn
+                      variant="ghost"
+                      size="sm"
+                      disabled={uploadAttachmentMut.isPending}
+                      onClick={() => attachmentInputRef.current?.click()}
+                    >
+                      <Upload size={12} />
+                      <span>{uploadAttachmentMut.isPending ? t("جاري الرفع...", "Uploading...") : t("إرفاق ملف", "Attach File")}</span>
+                    </Btn>
+                  </div>
+                </div>
+
+                {attachmentError && (
+                  <div role="alert" className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs">
+                    {attachmentError}
+                  </div>
+                )}
+
+                {(selectedTicket.attachments ?? []).length === 0 ? (
+                  <p className="text-xs text-gray-400">{t("لا توجد مرفقات", "No attachments")}</p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {(selectedTicket.attachments ?? []).map((att) => (
+                      <div key={att.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gray-100 px-3 py-2 text-xs">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <FileText size={13} className="text-purple-600 shrink-0" />
+                          <span className="font-medium text-gray-800 truncate">{att.filename}</span>
+                        </div>
+                        <Btn
+                          variant="ghost"
+                          size="sm"
+                          disabled={downloadingAttId === att.id}
+                          onClick={() => handleDownloadAttachment(att.id, att.filename, att.downloadUrl)}
+                        >
+                          <Download size={12} />
+                          <span>{downloadingAttId === att.id ? t("جاري التحميل...", "Downloading...") : t("تحميل", "Download")}</span>
+                        </Btn>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }
